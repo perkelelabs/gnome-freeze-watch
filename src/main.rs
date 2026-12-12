@@ -8,7 +8,7 @@ use crate::mail::{append_log, send_local_mail};
 use crate::procfs::{
     CgroupSnapshot, clk_tck, current_uid, find_gnome_shell_pid, find_thread_tids,
     local_timestamp_iso, read_cgroup_snapshot, read_gpu_sample, read_meminfo_summary,
-    read_recent_journal, read_system_psi, read_thread_stat,
+    read_recent_journal, read_system_psi, read_thp_defrag, read_thread_stat,
 };
 use crate::state::{
     BurstSample, Config, CooldownTracker, KmsSample, KmsStuckTracker, ReportContext, TriggerKind,
@@ -473,6 +473,15 @@ fn run_status(cfg: &Config) -> ExitCode {
         fmt_bytes(snap.swap_current),
     );
     println!("GPU            : {}", read_gpu_sample());
+    println!(
+        "VM compaction  : stalls={} fail={} buddy_normal_o8/9/10={}/{}/{} thp_defrag={}",
+        snap.vm_compact.compact_stall,
+        snap.vm_compact.compact_fail,
+        snap.buddy.normal_o8,
+        snap.buddy.normal_o9,
+        snap.buddy.normal_o10,
+        read_thp_defrag()
+    );
     println!("Mail recipient : {}", cfg.recipient);
     println!("Log path       : {}", cfg.log_path.display());
 

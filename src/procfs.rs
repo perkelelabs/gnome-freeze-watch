@@ -34,6 +34,25 @@ pub struct CgroupMemStat {
     pub workingset_refault_file: u64,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VmCompactStat {
+    pub compact_stall: u64,
+    pub compact_fail: u64,
+    pub compact_success: u64,
+    pub allocstall_normal: u64,
+    pub allocstall_movable: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BuddyHighOrders {
+    pub normal_o8: u64,
+    pub normal_o9: u64,
+    pub normal_o10: u64,
+    pub dma32_o8: u64,
+    pub dma32_o9: u64,
+    pub dma32_o10: u64,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CgroupSnapshot {
     pub cgroup_rel: Option<String>,
@@ -47,6 +66,8 @@ pub struct CgroupSnapshot {
     pub io_psi: PressureSnapshot,
     pub main_thread: Option<ThreadStat>,
     pub kms_thread: Option<ThreadStat>,
+    pub vm_compact: VmCompactStat,
+    pub buddy: BuddyHighOrders,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,6 +193,67 @@ pub fn parse_cgroup_v2_path(raw: &str) -> Option<String> {
     None
 }
 
+/// Parses compaction and allocstall counters from `/proc/vmstat`.
+pub fn parse_vmstat_compaction(raw: &str) -> VmCompactStat {
+    let mut stat = VmCompactStat::default();
+    for line in raw.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(key), Some(val_str)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let Ok(val) = val_str.parse::<u64>() else {
+            continue;
+        };
+        match key {
+            "compact_stall" => stat.compact_stall = val,
+            "compact_fail" => stat.compact_fail = val,
+            "compact_success" => stat.compact_success = val,
+            "allocstall_normal" => stat.allocstall_normal = val,
+            "allocstall_movable" => stat.allocstall_movable = val,
+            _ => {}
+        }
+    }
+    stat
+}
+
+/// Parses order 8, 9, and 10 free block counts for Normal and DMA32 from `/proc/buddyinfo`.
+pub fn parse_buddyinfo_high_orders(raw: &str) -> BuddyHighOrders {
+    let mut buddy = BuddyHighOrders::default();
+    for line in raw.lines() {
+        let Some((_, rest)) = line.split_once("zone") else {
+            continue;
+        };
+        let tokens: Vec<&str> = rest.split_whitespace().collect();
+        // tokens[0] is zone name (e.g. "Normal", "DMA32"); indices 1..=11 are orders 0..=10.
+        if tokens.len() < 12 {
+            continue;
+        }
+        let Ok(o8) = tokens[9].parse::<u64>() else {
+            continue;
+        };
+        let Ok(o9) = tokens[10].parse::<u64>() else {
+            continue;
+        };
+        let Ok(o10) = tokens[11].parse::<u64>() else {
+            continue;
+        };
+        match tokens[0] {
+            "Normal" => {
+                buddy.normal_o8 += o8;
+                buddy.normal_o9 += o9;
+                buddy.normal_o10 += o10;
+            }
+            "DMA32" => {
+                buddy.dma32_o8 += o8;
+                buddy.dma32_o9 += o9;
+                buddy.dma32_o10 += o10;
+            }
+            _ => {}
+        }
+    }
+    buddy
+}
+
 pub fn current_uid() -> u32 {
     fs::read_to_string("/proc/self/status")
         .ok()
@@ -285,7 +367,27 @@ pub fn read_cgroup_snapshot(pid: Option<u32>) -> CgroupSnapshot {
     let tids = find_thread_tids(pid);
     snap.main_thread = read_thread_stat(pid, tids.main);
     snap.kms_thread = tids.kms.and_then(|tid| read_thread_stat(pid, tid));
+    if let Ok(raw) = fs::read_to_string("/proc/vmstat") {
+        snap.vm_compact = parse_vmstat_compaction(&raw);
+    }
+    if let Ok(raw) = fs::read_to_string("/proc/buddyinfo") {
+        snap.buddy = parse_buddyinfo_high_orders(&raw);
+    }
     snap
+}
+
+pub fn read_thp_defrag() -> String {
+    let Ok(raw) = fs::read_to_string("/sys/kernel/mm/transparent_hugepage/defrag") else {
+        return "n/a".into();
+    };
+    for tok in raw.split_whitespace() {
+        if let Some(inner) = tok.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+            && !inner.is_empty()
+        {
+            return inner.to_owned();
+        }
+    }
+    raw.trim().to_owned()
 }
 
 pub fn read_gpu_sample() -> String {
@@ -504,5 +606,35 @@ mod tests {
         assert!(summary.contains("MemTotal:"));
         assert!(summary.contains("MemAvailable:"));
         assert!(!summary.contains("MemFree:"));
+    }
+
+    #[test]
+    fn parses_vmstat_compaction_and_buddyinfo_high_orders() {
+        let vmstat = "\
+compact_stall 22965
+compact_fail 9514
+compact_success 13451
+allocstall_normal 33868
+allocstall_movable 31315
+";
+        let c = parse_vmstat_compaction(vmstat);
+        assert_eq!(c.compact_stall, 22965);
+        assert_eq!(c.compact_fail, 9514);
+        assert_eq!(c.compact_success, 13451);
+        assert_eq!(c.allocstall_normal, 33868);
+        assert_eq!(c.allocstall_movable, 31315);
+
+        let buddy = "\
+Node 0, zone      DMA      1      0      0      0      0      1      1      1      0      1      2 
+Node 0, zone    DMA32    575    839    650    660    459    342    250     22     48      2      0 
+Node 0, zone   Normal  10109   3265    792   1194    500    923   3765    561    770     27      0 
+";
+        let b = parse_buddyinfo_high_orders(buddy);
+        assert_eq!(b.dma32_o8, 48);
+        assert_eq!(b.dma32_o9, 2);
+        assert_eq!(b.dma32_o10, 0);
+        assert_eq!(b.normal_o8, 770);
+        assert_eq!(b.normal_o9, 27);
+        assert_eq!(b.normal_o10, 0);
     }
 }

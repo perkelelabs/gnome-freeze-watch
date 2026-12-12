@@ -71,6 +71,7 @@ impl TriggerKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CauseHint {
+    MemoryCompaction,
     MemoryReclaim,
     ZramSwapIn,
     MainThreadCpu,
@@ -81,6 +82,7 @@ pub enum CauseHint {
 impl CauseHint {
     pub fn as_string(&self) -> String {
         match self {
+            Self::MemoryCompaction => "memory-compaction".into(),
             Self::MemoryReclaim => "memory-reclaim".into(),
             Self::ZramSwapIn => "zram-swapin".into(),
             Self::MainThreadCpu => "main-thread-cpu".into(),
@@ -221,6 +223,13 @@ pub fn infer_cause_hint(
             .pgsteal_direct
             .saturating_sub(b.mem_stat.pgsteal_direct);
         if mem_full_delta_us >= 150_000 || pgsteal_direct_delta > 0 {
+            let compact_stall_delta = after
+                .vm_compact
+                .compact_stall
+                .saturating_sub(b.vm_compact.compact_stall);
+            if pgsteal_direct_delta == 0 && compact_stall_delta > 0 {
+                return CauseHint::MemoryCompaction;
+            }
             return CauseHint::MemoryReclaim;
         }
 
@@ -377,6 +386,50 @@ pub fn format_report(ctx: &ReportContext<'_>) -> (String, String) {
         fmt_opt_u64(ctx.after.memory_low),
     ));
     lines.push(String::new());
+    lines.push("=== VM compaction & fragmentation ===".into());
+    if let Some(b) = ctx.before {
+        let a = ctx.after;
+        let alloc_b = b
+            .vm_compact
+            .allocstall_normal
+            .saturating_add(b.vm_compact.allocstall_movable);
+        let alloc_a = a
+            .vm_compact
+            .allocstall_normal
+            .saturating_add(a.vm_compact.allocstall_movable);
+        lines.push(format!(
+            "  compact_stall: +{} (total={}) compact_fail: +{} (total={}) allocstall: +{}",
+            a.vm_compact
+                .compact_stall
+                .saturating_sub(b.vm_compact.compact_stall),
+            a.vm_compact.compact_stall,
+            a.vm_compact
+                .compact_fail
+                .saturating_sub(b.vm_compact.compact_fail),
+            a.vm_compact.compact_fail,
+            alloc_a.saturating_sub(alloc_b),
+        ));
+    } else {
+        let a = ctx.after;
+        let alloc_a = a
+            .vm_compact
+            .allocstall_normal
+            .saturating_add(a.vm_compact.allocstall_movable);
+        lines.push(format!(
+            "  compact_stall: total={} compact_fail: total={} allocstall: total={}",
+            a.vm_compact.compact_stall, a.vm_compact.compact_fail, alloc_a
+        ));
+    }
+    lines.push(format!(
+        "  buddyinfo Normal order 8/9/10: {}/{}/{} (DMA32: {}/{}/{})",
+        ctx.after.buddy.normal_o8,
+        ctx.after.buddy.normal_o9,
+        ctx.after.buddy.normal_o10,
+        ctx.after.buddy.dma32_o8,
+        ctx.after.buddy.dma32_o9,
+        ctx.after.buddy.dma32_o10,
+    ));
+    lines.push(String::new());
     lines.push(format!("=== Burst samples ({}) ===", ctx.samples.len()));
     for s in ctx.samples {
         lines.push(format!(
@@ -442,12 +495,19 @@ mod tests {
             ..Default::default()
         };
 
-        // 1. Memory reclaim
+        // 1. Memory reclaim vs memory compaction
         let mut after_mem = before.clone();
         after_mem.mem_psi.full_total_us = 200_000;
         assert_eq!(
             infer_cause_hint(900, Some(&before), &after_mem, &[], 100),
             CauseHint::MemoryReclaim
+        );
+
+        let mut after_compact = after_mem.clone();
+        after_compact.vm_compact.compact_stall = 3;
+        assert_eq!(
+            infer_cause_hint(900, Some(&before), &after_compact, &[], 100),
+            CauseHint::MemoryCompaction
         );
 
         // 2. Zram swap-in
@@ -610,8 +670,13 @@ mod tests {
 
         let mut before = CgroupSnapshot::default();
         before.mem_stat.pswpin = 100;
+        before.vm_compact.compact_stall = 10;
         let mut after = before.clone();
         after.mem_stat.pswpin = 400;
+        after.vm_compact.compact_stall = 14;
+        after.buddy.normal_o8 = 5;
+        after.buddy.normal_o9 = 2;
+        after.buddy.normal_o10 = 1;
         after.memory_min = Some(209_715_200);
         after.memory_low = Some(536_870_912);
         let psi = (
@@ -637,5 +702,7 @@ mod tests {
         assert!(!body.contains('\u{2013}'));
         assert!(body.contains("pswpin: +300 (total=400)"));
         assert!(body.contains("memory.min=209715200 memory.low=536870912"));
+        assert!(body.contains("compact_stall: +4 (total=14)"));
+        assert!(body.contains("buddyinfo Normal order 8/9/10: 5/2/1"));
     }
 }
