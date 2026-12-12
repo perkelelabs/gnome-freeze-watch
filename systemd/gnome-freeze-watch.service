@@ -1,0 +1,13 @@
+[Unit]
+Description=gnome-freeze-watch - Detect GNOME Shell and KMS stalls and send local mail reports
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/gnome-freeze-watch run
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target
